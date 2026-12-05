@@ -1288,9 +1288,24 @@ imagewindow_next_image(GSimpleAction *action,
 {
 	Imagewindow *win = IMAGEWINDOW(user_data);
 
+	/* If the next image was prefetched and is ready, switch to it even
+	 * while the current one is still loading.
+	 */
+	const char *next_file = win->n_files > 0 ?
+		win->files[(win->current_file + 1) % win->n_files] : NULL;
+	gboolean next_loaded = FALSE;
+
+	if (next_file) {
+		Active *active = imagewindow_active_lookup_by_filename(win, next_file);
+
+		if (active)
+			g_object_get(imageui_get_tilesource(active->imageui),
+				"loaded", &next_loaded, NULL);
+	}
+
 	// if there's a background load active, do nothing
 	// we want to prevent many bg loads queueing up
-	if (imagewindow_loading(win))
+	if (imagewindow_loading(win) && !next_loaded)
 		return;
 
 	if (win->n_files > 0) {
@@ -1312,9 +1327,22 @@ imagewindow_prev_image(GSimpleAction *action,
 {
 	Imagewindow *win = IMAGEWINDOW(user_data);
 
+	const char *prev_file = win->n_files > 0 ?
+		win->files[(win->current_file + win->n_files - 1) % win->n_files] :
+		NULL;
+	gboolean prev_loaded = FALSE;
+
+	if (prev_file) {
+		Active *active = imagewindow_active_lookup_by_filename(win, prev_file);
+
+		if (active)
+			g_object_get(imageui_get_tilesource(active->imageui),
+				"loaded", &prev_loaded, NULL);
+	}
+
 	// if there's a background load active, then do nothing
 	// we want to prevent many bg loads queueing up
-	if (imagewindow_loading(win))
+	if (imagewindow_loading(win) && !prev_loaded)
 		return;
 
 	if (win->n_files > 0) {
