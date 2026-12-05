@@ -650,6 +650,47 @@ imagewindow_imageui_set_visible(Imagewindow *win, Imageui *imageui)
 }
 
 #ifndef NIP4
+/* Warm the next file in the directory in the background, so the user can
+ * flick through a folder at full speed. The imageui is added to the window
+ * (hidden) and to the active list, so a later "next image" just switches to
+ * it. Only one image is warmed: each one costs a full decode and roughly the
+ * uncompressed image size in RAM.
+ */
+static void
+imagewindow_prefetch_next(Imagewindow *win)
+{
+	const char *prefetch_env = g_getenv("VIPS_DISP_PREFETCH");
+
+	if (win->n_files <= 1 || (prefetch_env && !g_strcmp0(prefetch_env, "0")))
+		return;
+
+	const char *filename =
+		win->files[(win->current_file + 1) % win->n_files];
+
+	/* Already loaded (or being loaded)?
+	 */
+	if (imagewindow_active_lookup_by_filename(win, filename))
+		return;
+
+	g_autoptr(Tilesource) tilesource = tilesource_new_from_file(filename);
+	if (!tilesource) {
+		/* Not an image, or it failed to open. Don't let a stale error
+		 * message leak into the next real error.
+		 */
+		vips_error_clear();
+		return;
+	}
+
+	Imageui *imageui = imageui_new(tilesource);
+	if (!imageui)
+		return;
+
+	imagewindow_imageui_add(win, imageui);
+
+	if (g_getenv("VIPS_DISP_PREFETCH_DEBUG"))
+		g_message("vipsdisp: prefetched %s", filename);
+}
+
 static void
 imagewindow_open_current_file(Imagewindow *win)
 {
@@ -701,6 +742,10 @@ imagewindow_open_current_file(Imagewindow *win)
 		}
 
 		imagewindow_imageui_set_visible(win, imageui);
+
+		/* Warm the next file while this one is on screen.
+		 */
+		imagewindow_prefetch_next(win);
 	}
 }
 #endif /*!NIP4*/
