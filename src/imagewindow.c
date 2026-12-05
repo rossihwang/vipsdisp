@@ -52,6 +52,13 @@ struct _Imagewindow {
 	int current_file;
 	char *dirname;
 
+	/* A next/prev request made while the current image was still loading,
+	 * and the timer we use to apply it once things are ready. See
+	 * imagewindow_queue_pending().
+	 */
+	int pending_dir;
+	guint pending_id;
+
 #ifndef NIP4
 	/* The current save and load directories.
 	 */
@@ -805,6 +812,11 @@ imagewindow_dispose(GObject *object)
 	printf("imagewindow_dispose:\n");
 #endif /*DEBUG*/
 
+	if (win->pending_id) {
+		g_source_remove(win->pending_id);
+		win->pending_id = 0;
+	}
+
 #ifdef NIP4
 	FREESID(win->iimage_changed_sid, win->iimage);
 	FREESID(win->iimage_destroy_sid, win->iimage);
@@ -1317,6 +1329,70 @@ imagewindow_loading(Imagewindow *win)
 	return FALSE;
 }
 
+static void imagewindow_next_image(GSimpleAction *action,
+	GVariant *state, gpointer user_data);
+static void imagewindow_prev_image(GSimpleAction *action,
+	GVariant *state, gpointer user_data);
+
+/* A next/prev request made while the current image was still loading. We
+ * can't just drop it: the window feels dead and the user has to press
+ * again. We can't run it immediately either: that starts a second decode of
+ * the image which is still loading. So we queue it and apply it as soon as
+ * this image and the one we are heading for are ready.
+ */
+static gboolean
+imagewindow_pending_cb(gpointer user_data)
+{
+	Imagewindow *win = IMAGEWINDOW(user_data);
+
+	win->pending_id = 0;
+
+	int dir = win->pending_dir;
+	if (dir == 0)
+		return G_SOURCE_REMOVE;
+
+	const char *target = NULL;
+	if (win->n_files > 0) {
+		int i = (win->current_file +
+			(dir > 0 ? 1 : win->n_files - 1)) % win->n_files;
+		target = win->files[i];
+	}
+
+	Active *active =
+		target ? imagewindow_active_lookup_by_filename(win, target) : NULL;
+	gboolean ready = TRUE;
+	if (active) {
+		gboolean loaded;
+		g_object_get(imageui_get_tilesource(active->imageui),
+			"loaded", &loaded, NULL);
+		ready = loaded;
+	}
+
+	if (imagewindow_loading(win) || !ready) {
+		win->pending_id = g_timeout_add(30, imagewindow_pending_cb, win);
+		return G_SOURCE_REMOVE;
+	}
+
+	win->pending_dir = 0;
+	if (dir > 0)
+		imagewindow_next_image(NULL, NULL, win);
+	else
+		imagewindow_prev_image(NULL, NULL, win);
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+imagewindow_queue_pending(Imagewindow *win, int dir)
+{
+	if (win->n_files <= 1)
+		return;
+
+	win->pending_dir = dir;
+	if (!win->pending_id)
+		win->pending_id = g_timeout_add(30, imagewindow_pending_cb, win);
+}
+
 static void
 imagewindow_next_image(GSimpleAction *action,
 	GVariant *state, gpointer user_data)
@@ -1338,10 +1414,12 @@ imagewindow_next_image(GSimpleAction *action,
 				"loaded", &next_loaded, NULL);
 	}
 
-	// if there's a background load active, do nothing
-	// we want to prevent many bg loads queueing up
-	if (imagewindow_loading(win) && !next_loaded)
+	// don't start a second decode while the current image is loading, but
+	// don't throw the request away either
+	if (imagewindow_loading(win) && !next_loaded) {
+		imagewindow_queue_pending(win, 1);
 		return;
+	}
 
 	if (win->n_files > 0) {
 		win->transition = GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT;
@@ -1375,10 +1453,12 @@ imagewindow_prev_image(GSimpleAction *action,
 				"loaded", &prev_loaded, NULL);
 	}
 
-	// if there's a background load active, then do nothing
-	// we want to prevent many bg loads queueing up
-	if (imagewindow_loading(win) && !prev_loaded)
+	// don't start a second decode while the current image is loading, but
+	// don't throw the request away either
+	if (imagewindow_loading(win) && !prev_loaded) {
+		imagewindow_queue_pending(win, -1);
 		return;
+	}
 
 	if (win->n_files > 0) {
 		win->transition = GTK_STACK_TRANSITION_TYPE_SLIDE_RIGHT;
