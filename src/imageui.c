@@ -1144,24 +1144,26 @@ static struct {
 	{ GDK_KEY_9, 9.0 }
 };
 
-/* TRUE if the image already fits the window in this axis, ie. there is
- * nothing to pan: the plain arrow keys then change image instead.
+/* Activate a window action. Window actions live in the "win." namespace:
+ * that is the name they are exported under (app.c uses "win.next_image" for
+ * the accelerators), and a plain "next_image" does not resolve from a child
+ * widget. Try the toplevel first, then ourselves.
  */
-static gboolean
-imageui_fits(Imageui *imageui, gboolean horizontal)
+static void
+imageui_activate(Imageui *imageui, const char *name)
 {
-	GtkAdjustment *adjustment = horizontal ?
-		gtk_scrolled_window_get_hadjustment(
-			GTK_SCROLLED_WINDOW(imageui->scrolled_window)) :
-		gtk_scrolled_window_get_vadjustment(
-			GTK_SCROLLED_WINDOW(imageui->scrolled_window));
+	GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(imageui));
+	g_autofree char *action = g_strdup_printf("win.%s", name);
+	gboolean ok = FALSE;
 
-	if (!adjustment)
-		return FALSE;
+	if (root)
+		ok = gtk_widget_activate_action(GTK_WIDGET(root), action, NULL);
 
-	return gtk_adjustment_get_upper(adjustment) -
-		gtk_adjustment_get_lower(adjustment) <=
-		gtk_adjustment_get_page_size(adjustment) + 0.5;
+	if (!ok)
+		ok = gtk_widget_activate_action(GTK_WIDGET(imageui), action, NULL);
+
+	if (g_getenv("VIPS_DISP_DEBUG_KEYS"))
+		g_message("vipsdisp: activate %s: %s", action, ok ? "ok" : "failed");
 }
 
 static gboolean
@@ -1224,9 +1226,8 @@ imageui_key_pressed(GtkEventControllerKey *key,
 			else if (modifiers & GDK_CONTROL_MASK)
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_START, TRUE, &result);
-			else if (imageui_fits(imageui, TRUE))
-				gtk_widget_activate_action(GTK_WIDGET(imageui),
-					"prev_image", NULL);
+			else if (imagedisplay_fits(IMAGEDISPLAY(imageui->imagedisplay), TRUE))
+				imageui_activate(imageui, "prev_image");
 			else
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_STEP_LEFT, TRUE, &result);
@@ -1241,9 +1242,8 @@ imageui_key_pressed(GtkEventControllerKey *key,
 			else if (modifiers & GDK_CONTROL_MASK)
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_END, TRUE, &result);
-			else if (imageui_fits(imageui, TRUE))
-				gtk_widget_activate_action(GTK_WIDGET(imageui),
-					"next_image", NULL);
+			else if (imagedisplay_fits(IMAGEDISPLAY(imageui->imagedisplay), TRUE))
+				imageui_activate(imageui, "next_image");
 			else
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_STEP_RIGHT, TRUE, &result);

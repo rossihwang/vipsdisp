@@ -1019,6 +1019,19 @@ imagedisplay_textures_free(Imagedisplay *imagedisplay)
 	g_clear_pointer(&imagedisplay->tile_textures, g_hash_table_destroy);
 }
 
+gboolean
+imagedisplay_fits(Imagedisplay *imagedisplay, gboolean horizontal)
+{
+	double content = horizontal ?
+		imagedisplay->image_rect.width * imagedisplay->scale :
+		imagedisplay->image_rect.height * imagedisplay->scale;
+	double widget = horizontal ?
+		imagedisplay->widget_rect.width :
+		imagedisplay->widget_rect.height;
+
+	return content <= widget + 0.5;
+}
+
 static gboolean
 imagedisplay_render(GtkGLArea *area, GdkGLContext *context)
 {
