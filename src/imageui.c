@@ -1226,7 +1226,7 @@ imageui_key_pressed(GtkEventControllerKey *key,
 					GTK_SCROLL_START, TRUE, &result);
 			else if (imageui_fits(imageui, TRUE))
 				gtk_widget_activate_action(GTK_WIDGET(imageui),
-					"win.prev_image", NULL);
+					"prev_image", NULL);
 			else
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_STEP_LEFT, TRUE, &result);
@@ -1243,7 +1243,7 @@ imageui_key_pressed(GtkEventControllerKey *key,
 					GTK_SCROLL_END, TRUE, &result);
 			else if (imageui_fits(imageui, TRUE))
 				gtk_widget_activate_action(GTK_WIDGET(imageui),
-					"win.next_image", NULL);
+					"next_image", NULL);
 			else
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_STEP_RIGHT, TRUE, &result);
