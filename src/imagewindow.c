@@ -130,7 +130,38 @@ static guint imagewindow_signals[SIG_LAST] = { 0 };
 static GType *imagewindow_supported_types;
 static int imagewindow_n_supported_types;
 
-static const int imagewindow_max_active = 3;
+/* How many images to warm ahead of the visible one. Each one costs a full
+ * decode and roughly the uncompressed image size in RAM, so keep this small.
+ * Override with VIPS_DISP_PREFETCH_DEPTH. VIPS_DISP_PREFETCH=0 still turns
+ * prefetching off completely.
+ */
+static int
+imagewindow_prefetch_depth(void)
+{
+	static int depth = -1;
+
+	if (depth < 0) {
+		const char *depth_env = g_getenv("VIPS_DISP_PREFETCH_DEPTH");
+		const char *prefetch_env = g_getenv("VIPS_DISP_PREFETCH");
+
+		depth = 2;
+		if (depth_env)
+			depth = VIPS_CLIP(0, atoi(depth_env), 4);
+
+		if (prefetch_env && !g_strcmp0(prefetch_env, "0"))
+			depth = 0;
+	}
+
+	return depth;
+}
+
+/* The visible image, plus the prefetched ones, plus one to flick back to.
+ */
+static int
+imagewindow_max_active(void)
+{
+	return VIPS_MAX(3, imagewindow_prefetch_depth() + 2);
+}
 
 static void
 imagewindow_set_error(Imagewindow *win, const char *message)
@@ -238,7 +269,7 @@ imagewindow_active_add(Imagewindow *win, Imageui *imageui)
 
 	imagewindow_active_touch(win, active);
 
-	while (g_slist_length(win->active) > imagewindow_max_active) {
+	while (g_slist_length(win->active) > imagewindow_max_active()) {
 		Active *oldest;
 
 		oldest = NULL;
@@ -661,45 +692,49 @@ imagewindow_imageui_set_visible(Imagewindow *win, Imageui *imageui)
 }
 
 #ifndef NIP4
-/* Warm the next file in the directory in the background, so the user can
- * flick through a folder at full speed. The imageui is added to the window
+/* Warm the next few files in the directory in the background, so the user can
+ * flick through a folder at full speed. The imageuis are added to the window
  * (hidden) and to the active list, so a later "next image" just switches to
- * it. Only one image is warmed: each one costs a full decode and roughly the
- * uncompressed image size in RAM.
+ * one. Each one costs a full decode and roughly the uncompressed image size
+ * in RAM, so the depth is small (see imagewindow_prefetch_depth()).
  */
 static void
 imagewindow_prefetch_next(Imagewindow *win)
 {
-	const char *prefetch_env = g_getenv("VIPS_DISP_PREFETCH");
+	int depth = imagewindow_prefetch_depth();
 
-	if (win->n_files <= 1 || (prefetch_env && !g_strcmp0(prefetch_env, "0")))
+	if (win->n_files <= 1 || depth == 0)
 		return;
 
-	const char *filename =
-		win->files[(win->current_file + 1) % win->n_files];
+	for (int i = 1; i <= depth; i++) {
+		const char *filename =
+			win->files[(win->current_file + i) % win->n_files];
 
-	/* Already loaded (or being loaded)?
-	 */
-	if (imagewindow_active_lookup_by_filename(win, filename))
-		return;
-
-	g_autoptr(Tilesource) tilesource = tilesource_new_from_file(filename);
-	if (!tilesource) {
-		/* Not an image, or it failed to open. Don't let a stale error
-		 * message leak into the next real error.
+		/* Already loaded (or being loaded)? This also catches the
+		 * current file when the folder is smaller than the depth.
 		 */
-		vips_error_clear();
-		return;
+		if (imagewindow_active_lookup_by_filename(win, filename))
+			continue;
+
+		g_autoptr(Tilesource) tilesource =
+			tilesource_new_from_file(filename);
+		if (!tilesource) {
+			/* Not an image, or it failed to open. Don't let a stale
+			 * error message leak into the next real error.
+			 */
+			vips_error_clear();
+			continue;
+		}
+
+		Imageui *imageui = imageui_new(tilesource);
+		if (!imageui)
+			continue;
+
+		imagewindow_imageui_add(win, imageui);
+
+		if (g_getenv("VIPS_DISP_PREFETCH_DEBUG"))
+			g_message("vipsdisp: prefetched %s", filename);
 	}
-
-	Imageui *imageui = imageui_new(tilesource);
-	if (!imageui)
-		return;
-
-	imagewindow_imageui_add(win, imageui);
-
-	if (g_getenv("VIPS_DISP_PREFETCH_DEBUG"))
-		g_message("vipsdisp: prefetched %s", filename);
 }
 
 static void
