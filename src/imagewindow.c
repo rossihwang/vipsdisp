@@ -170,6 +170,8 @@ imagewindow_max_active(void)
 	return VIPS_MAX(3, imagewindow_prefetch_depth() + 2);
 }
 
+static void imagewindow_prefetch_loaded(Tilesource *tilesource, Imagewindow *win);
+
 static void
 imagewindow_set_error(Imagewindow *win, const char *message)
 {
@@ -699,6 +701,18 @@ imagewindow_imageui_set_visible(Imagewindow *win, Imageui *imageui)
 }
 
 #ifndef NIP4
+/* A prefetched image has loaded: warm the level we are going to display it
+ * at, so switching to it doesn't have to wait for the render thread.
+ */
+static void
+imagewindow_prefetch_loaded(Tilesource *tilesource, Imagewindow *win)
+{
+	Tilesource *visible = imagewindow_get_tilesource(win);
+
+	if (visible)
+		tilesource_prepare_display(tilesource, visible->current_z);
+}
+
 /* Warm the next few files in the directory in the background, so the user can
  * flick through a folder at full speed. The imageuis are added to the window
  * (hidden) and to the active list, so a later "next image" just switches to
@@ -732,6 +746,9 @@ imagewindow_prefetch_next(Imagewindow *win)
 			vips_error_clear();
 			continue;
 		}
+
+		g_signal_connect_object(tilesource, "loaded",
+			G_CALLBACK(imagewindow_prefetch_loaded), win, 0);
 
 		Imageui *imageui = imageui_new(tilesource);
 		if (!imageui)

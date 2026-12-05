@@ -2065,6 +2065,55 @@ tilesource_background_load(Tilesource *tilesource)
 		tilesource, NULL);
 }
 
+/* Build the display pipeline for @z and ask for every tile at that level, so
+ * the background render thread can paint them before the image is shown.
+ * Used to warm prefetched images: the render itself is slow, but it can run
+ * while the image is still hidden.
+ */
+void
+tilesource_prepare_display(Tilesource *tilesource, int z)
+{
+	if (!tilesource->loaded ||
+		!tilesource->base ||
+		tilesource->synchronous ||
+		z < 0)
+		return;
+
+	if (tilesource->current_z != z ||
+		!tilesource->image) {
+		tilesource->current_z = z;
+		if (tilesource_update_image(tilesource))
+			return;
+	}
+
+	if (!tilesource->image ||
+		!tilesource->image_region)
+		return;
+
+	VipsRect image = {0, 0,
+		tilesource->image->Xsize, tilesource->image->Ysize};
+
+	/* Not worth it for very large levels: the render would flush every
+	 * tile we hold and cost more than it saves.
+	 */
+	int tiles = ((image.width + TILE_SIZE - 1) / TILE_SIZE) *
+		((image.height + TILE_SIZE - 1) / TILE_SIZE);
+	if (tiles > MAX_TILES)
+		return;
+
+	VipsRect tile;
+	tile.width = TILE_SIZE;
+	tile.height = TILE_SIZE;
+	for (tile.top = 0; tile.top < image.height; tile.top += TILE_SIZE)
+		for (tile.left = 0; tile.left < image.width; tile.left += TILE_SIZE) {
+			VipsRect hit;
+
+			vips_rect_intersectrect(&tile, &image, &hit);
+			if (vips_region_prepare(tilesource->image_region, &hit))
+				return;
+		}
+}
+
 /* Request a tile from the pipeline. The tile might be already there (in
  * cache), and we are all done, or it might need to be computed and collected
  * later.

@@ -280,6 +280,7 @@ gboolean tilesource_has_imageinfo(Tilesource *tilesource, Imageinfo *ii);
 void tilesource_background_load(Tilesource *tilesource);
 
 int tilesource_request_tile(Tilesource *tilesource, Tile *tile);
+void tilesource_prepare_display(Tilesource *tilesource, int z);
 int tilesource_collect_tile(Tilesource *tilesource, Tile *tile);
 
 const char *tilesource_get_path(Tilesource *tilesource);
