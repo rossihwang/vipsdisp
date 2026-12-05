@@ -1226,11 +1226,8 @@ imageui_key_pressed(GtkEventControllerKey *key,
 			else if (modifiers & GDK_CONTROL_MASK)
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_START, TRUE, &result);
-			else if (imagedisplay_fits(IMAGEDISPLAY(imageui->imagedisplay), TRUE))
-				imageui_activate(imageui, "prev_image");
 			else
-				g_signal_emit_by_name(scrolled_window, "scroll-child",
-					GTK_SCROLL_STEP_LEFT, TRUE, &result);
+				imageui_activate(imageui, "prev_image");
 
 			handled = TRUE;
 			break;
@@ -1242,11 +1239,8 @@ imageui_key_pressed(GtkEventControllerKey *key,
 			else if (modifiers & GDK_CONTROL_MASK)
 				g_signal_emit_by_name(scrolled_window, "scroll-child",
 					GTK_SCROLL_END, TRUE, &result);
-			else if (imagedisplay_fits(IMAGEDISPLAY(imageui->imagedisplay), TRUE))
-				imageui_activate(imageui, "next_image");
 			else
-				g_signal_emit_by_name(scrolled_window, "scroll-child",
-					GTK_SCROLL_STEP_RIGHT, TRUE, &result);
+				imageui_activate(imageui, "next_image");
 
 			handled = TRUE;
 			break;

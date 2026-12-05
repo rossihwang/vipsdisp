@@ -137,7 +137,8 @@ version of Windows, though it will be a bit slower.
 
 ## Shortcuts
 
-* Cursor keys to scroll around
+* Left / Right cursor keys. prev image, next image
+* Up / Down cursor keys to scroll vertically
 * Cursor keys plus shift to move by a screen size
 * Cursor keys plus ctrl to move to image edges
 * Number keys to pick a particular magnification
