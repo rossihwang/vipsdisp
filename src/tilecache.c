@@ -879,6 +879,48 @@ tilecache_snap_rect(graphene_rect_t *bounds)
 }
 #endif /*!HAVE_GTK_SNAPSHOT_SET_SNAP*/
 
+/* Pick the pyramid level to draw at, make sure the tiles covering the
+ * viewport have been requested, and sort them back to front. Returns the
+ * level to draw.
+ */
+int
+tilecache_prepare(Tilecache *tilecache, double scale, double x, double y,
+	graphene_rect_t *paint, VipsRect *viewport)
+{
+	/* Pick a pyramid layer. For enlarging, we leave the z at 0
+	 * (the highest res layer).
+	 */
+	int z;
+	if (scale > 1.0 ||
+		scale == 0)
+		z = 0;
+	else
+		z = VIPS_CLIP(0, log(1.0 / scale) / log(2.0), tilecache->n_levels - 1);
+
+	/* The viewport in level0 coordinates.
+	 */
+	double left = floor(x / scale);
+	double top = floor(y / scale);
+	double right = ceil((x + paint->size.width) / scale);
+	double bottom = ceil((y + paint->size.height) / scale);
+
+	viewport->left = left;
+	viewport->top = top;
+	viewport->width = VIPS_MAX(1, right - left);
+	viewport->height = VIPS_MAX(1, bottom - top);
+
+	/* Fetch any tiles we are missing, update any tiles we have that have
+	 * been flagged as having pixels ready for fetching.
+	 */
+	tilecache_request_area(tilecache, viewport, z);
+
+	/* Find the set of visible tiles, sorted back to front.
+	 */
+	tilecache_compute_visibility(tilecache, viewport, z);
+
+	return z;
+}
+
 /* Scale is how much the level0 image has been scaled, x/y is the position of
  * the top-left corner of @paint in the scaled image.
  *
@@ -923,40 +965,9 @@ tilecache_snapshot(Tilecache *tilecache, GtkSnapshot *snapshot,
 	tilecache_print(tilecache);
 #endif /*DEBUG_VERBOSE*/
 
-	/* Pick a pyramid layer. For enlarging, we leave the z at 0
-	 * (the highest res layer).
-	 */
-	int z;
-	if (scale > 1.0 ||
-		scale == 0)
-		z = 0;
-	else
-		z = VIPS_CLIP(0, log(1.0 / scale) / log(2.0), tilecache->n_levels - 1);
-
-	/* paint_rect in level0 coordinates.
-	 */
-	double left = floor(x / scale);
-	double top = floor(y / scale);
-	double right = ceil((x + paint->size.width) / scale);
-	double bottom = ceil((y + paint->size.height) / scale);
-
 	VipsRect viewport;
-	viewport.left = left;
-	viewport.top = top;
-	viewport.width = VIPS_MAX(1, right - left);
-	viewport.height = VIPS_MAX(1, bottom - top);
-
-	/* Fetch any tiles we are missing, update any tiles we have that have
-	 * been flagged as having pixels ready for fetching.
-	 */
-	tilecache_request_area(tilecache, &viewport, z);
-
-	/* Find the set of visible tiles, sorted back to front.
-	 *
-	 * FIXME ... we could often skip this, esp. when panning, unless we
-	 * cross a tile boundary.
-	 */
-	tilecache_compute_visibility(tilecache, &viewport, z);
+	int z = tilecache_prepare(tilecache,
+		scale, x, y, paint, &viewport);
 
 	/* Paint the backdrop.
 	 */

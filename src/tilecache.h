@@ -110,6 +110,12 @@ Tilecache *tilecache_new();
 
 /* Render the tiles to a snapshot.
  */
+/* Pick the pyramid level for this scale, request the tiles covering
+ * the viewport and sort them back to front. Returns the level.
+ */
+int tilecache_prepare(Tilecache *tilecache, double scale,
+	double x, double y, graphene_rect_t *paint, VipsRect *viewport);
+
 void tilecache_snapshot(Tilecache *tilecache, GtkSnapshot *snapshot,
 	double scale, double x, double y, graphene_rect_t *paint, gboolean debug);
 
