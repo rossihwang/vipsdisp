@@ -34,7 +34,7 @@
 #define IMAGEDISPLAY (APP_IMAGEDISPLAY)
 
 G_DECLARE_FINAL_TYPE(Imagedisplay, imagedisplay,
-	APP, IMAGEDISPLAY, GtkDrawingArea)
+	APP, IMAGEDISPLAY, GtkGLArea)
 
 void imagedisplay_image_to_gtk(Imagedisplay *imagedisplay,
 	double x_image, double y_image, double *x_gtk, double *y_gtk);

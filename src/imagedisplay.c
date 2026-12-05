@@ -29,6 +29,10 @@
 
 #include "package.h"
 
+#include <epoxy/gl.h>
+
+#include "tile.h"
+
 /*
 #define DEBUG_VERBOSE
 #define DEBUG
@@ -96,12 +100,23 @@ struct _Imagedisplay {
 	 * mapped or has been scrolled into view.
 	 */
 	gboolean enable;
+
+	/* GPU compositor state.
+	 */
+	gboolean gl_ready;
+	gboolean gl_failed;
+	GLuint gl_prog;
+	GLuint gl_vao;
+	GLuint gl_vbo;
+	GHashTable *tile_textures;
 };
 
-/* imagedisplay is actually a drawing area the size of the widget on screen: we
+static void imagedisplay_textures_free(Imagedisplay *imagedisplay);
+
+/* imagedisplay is actually a GL area the size of the widget on screen: we
  * do all scrolling ourselves.
  */
-G_DEFINE_TYPE_WITH_CODE(Imagedisplay, imagedisplay, GTK_TYPE_DRAWING_AREA,
+G_DEFINE_TYPE_WITH_CODE(Imagedisplay, imagedisplay, GTK_TYPE_GL_AREA,
 	G_IMPLEMENT_INTERFACE(GTK_TYPE_SCROLLABLE, NULL));
 
 enum {
@@ -153,6 +168,20 @@ imagedisplay_dispose(GObject *object)
 #ifdef DEBUG
 	printf("imagedisplay_dispose:\n");
 #endif /*DEBUG*/
+
+	if (imagedisplay->tile_textures &&
+		gtk_gl_area_get_context(GTK_GL_AREA(imagedisplay))) {
+		gtk_gl_area_make_current(GTK_GL_AREA(imagedisplay));
+		imagedisplay_textures_free(imagedisplay);
+	}
+
+	if (imagedisplay->gl_prog &&
+		gtk_gl_area_get_context(GTK_GL_AREA(imagedisplay))) {
+		gtk_gl_area_make_current(GTK_GL_AREA(imagedisplay));
+		glDeleteProgram(imagedisplay->gl_prog);
+		glDeleteBuffers(1, &imagedisplay->gl_vbo);
+		glDeleteVertexArrays(1, &imagedisplay->gl_vao);
+	}
 
 	VIPS_UNREF(imagedisplay->tilecache);
 	VIPS_UNREF(imagedisplay->tilesource);
@@ -703,7 +732,8 @@ imagedisplay_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 	paint.size.width = imagedisplay->paint_rect.width / pixel_size;
 	paint.size.height = imagedisplay->paint_rect.height / pixel_size;
 
-	if (imagedisplay->tilecache &&
+	if (!imagedisplay->gl_ready &&
+		imagedisplay->tilecache &&
 		imagedisplay->tilecache->n_levels > 0)
 		tilecache_snapshot(imagedisplay->tilecache, snapshot,
 			imagedisplay->scale / pixel_size,
@@ -766,7 +796,7 @@ imagedisplay_init(Imagedisplay *imagedisplay)
 
 	imagedisplay->scale = 1;
 
-	g_signal_connect(GTK_DRAWING_AREA(imagedisplay), "resize",
+	g_signal_connect(GTK_GL_AREA(imagedisplay), "resize",
 		G_CALLBACK(imagedisplay_resize), NULL);
 
 	gtk_widget_set_focusable(GTK_WIDGET(imagedisplay), TRUE);
@@ -797,6 +827,320 @@ imagedisplay_init(Imagedisplay *imagedisplay)
 		imagedisplay, 0);
 }
 
+/* ------------------------------------------------------------------------
+ * GPU tile compositor
+ *
+ * The tiles are decoded by libvips (CPU) and uploaded to GL once. Each tile
+ * is drawn as a quad resampled with a Catmull-Rom reconstruction filter, so
+ * zooming beyond 1:1 is smooth instead of nearest-neighbour blocky.
+ */
+
+typedef struct _TileTexture {
+	GLuint id;
+	gpointer bytes;
+} TileTexture;
+
+static const char *imagedisplay_vert_src =
+	"#version 150\n"
+	"in vec2 a_pos;\n"
+	"in vec2 a_uv;\n"
+	"out vec2 v_uv;\n"
+	"void main(void) {\n"
+	"    v_uv = a_uv;\n"
+	"    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+	"}\n";
+
+static const char *imagedisplay_frag_src =
+	"#version 150\n"
+	"uniform sampler2D u_tex;\n"
+	"uniform vec2 u_size;\n"
+	"in vec2 v_uv;\n"
+	"out vec4 frag;\n"
+	"float wc(float t) {\n"
+	"    t = abs(t);\n"
+	"    if (t <= 1.0) return 1.5 * t * t * t - 2.5 * t * t + 1.0;\n"
+	"    if (t < 2.0) return -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0;\n"
+	"    return 0.0;\n"
+	"}\n"
+	"void main(void) {\n"
+	"    vec2 p = v_uv * u_size - 0.5;\n"
+	"    vec2 base = floor(p);\n"
+	"    vec2 f = p - base;\n"
+	"    vec4 acc = vec4(0.0);\n"
+	"    float wsum = 0.0;\n"
+	"    for (int j = -1; j <= 2; j++)\n"
+	"        for (int i = -1; i <= 2; i++) {\n"
+	"            float w = wc(f.x - float(i)) * wc(f.y - float(j));\n"
+	"            ivec2 c = clamp(ivec2(base) + ivec2(i, j),\n"
+	"                ivec2(0), ivec2(u_size) - 1);\n"
+	"            acc += texelFetch(u_tex, c, 0) * w;\n"
+	"            wsum += w;\n"
+	"        }\n"
+	"    frag = acc / wsum;\n"
+	"}\n";
+
+static GLuint
+imagedisplay_compile_shader(GLenum type, const char *src)
+{
+	GLuint shader = glCreateShader(type);
+
+	glShaderSource(shader, 1, &src, NULL);
+	glCompileShader(shader);
+
+	GLint ok = 0;
+	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		char log[4096];
+
+		glGetShaderInfoLog(shader, sizeof log, NULL, log);
+		g_warning("vipsdisp: shader compile failed: %s", log);
+		glDeleteShader(shader);
+
+		return 0;
+	}
+
+	return shader;
+}
+
+static gboolean
+imagedisplay_gl_init(Imagedisplay *imagedisplay)
+{
+	GLuint vert = imagedisplay_compile_shader(GL_VERTEX_SHADER,
+		imagedisplay_vert_src);
+	GLuint frag = imagedisplay_compile_shader(GL_FRAGMENT_SHADER,
+		imagedisplay_frag_src);
+
+	if (!vert || !frag)
+		return FALSE;
+
+	GLuint prog = glCreateProgram();
+	glAttachShader(prog, vert);
+	glAttachShader(prog, frag);
+	glBindAttribLocation(prog, 0, "a_pos");
+	glBindAttribLocation(prog, 1, "a_uv");
+	glLinkProgram(prog);
+
+	GLint ok = 0;
+	glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		char log[4096];
+
+		glGetProgramInfoLog(prog, sizeof log, NULL, log);
+		g_warning("vipsdisp: program link failed: %s", log);
+		glDeleteProgram(prog);
+		glDeleteShader(vert);
+		glDeleteShader(frag);
+
+		return FALSE;
+	}
+
+	glDeleteShader(vert);
+	glDeleteShader(frag);
+
+	glGenVertexArrays(1, &imagedisplay->gl_vao);
+	glGenBuffers(1, &imagedisplay->gl_vbo);
+
+	glBindVertexArray(imagedisplay->gl_vao);
+	glBindBuffer(GL_ARRAY_BUFFER, imagedisplay->gl_vbo);
+	glBufferData(GL_ARRAY_BUFFER, 4 * 4 * sizeof(float), NULL,
+		GL_DYNAMIC_DRAW);
+	glEnableVertexAttribArray(0);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+		(void *) 0);
+	glEnableVertexAttribArray(1);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+		(void *) (2 * sizeof(float)));
+	glBindVertexArray(0);
+
+	imagedisplay->gl_prog = prog;
+	imagedisplay->tile_textures = g_hash_table_new(g_direct_hash,
+		g_direct_equal);
+
+	return TRUE;
+}
+
+static GLuint
+imagedisplay_tile_texture(Imagedisplay *imagedisplay, Tile *tile)
+{
+	if (!tile->bytes)
+		return 0;
+
+	if (g_hash_table_size(imagedisplay->tile_textures) > 512)
+		imagedisplay_textures_free(imagedisplay);
+
+	TileTexture *tt = g_hash_table_lookup(imagedisplay->tile_textures, tile);
+
+	if (tt && tt->bytes == tile->bytes)
+		return tt->id;
+
+	if (!tt) {
+		tt = g_new0(TileTexture, 1);
+		g_hash_table_insert(imagedisplay->tile_textures, tile, tt);
+	}
+	else
+		glDeleteTextures(1, &tt->id);
+
+	glGenTextures(1, &tt->id);
+	glBindTexture(GL_TEXTURE_2D, tt->id);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+	gsize length;
+	gconstpointer data = g_bytes_get_data(tile->bytes, &length);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, TILE_SIZE, TILE_SIZE, 0,
+		GL_RGBA, GL_UNSIGNED_BYTE, data);
+
+	tt->bytes = tile->bytes;
+
+	return tt->id;
+}
+
+static void
+imagedisplay_textures_free(Imagedisplay *imagedisplay)
+{
+	if (!imagedisplay->tile_textures)
+		return;
+
+	GHashTableIter iter;
+	gpointer key, value;
+
+	g_hash_table_iter_init(&iter, imagedisplay->tile_textures);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		TileTexture *tt = value;
+
+		glDeleteTextures(1, &tt->id);
+		g_free(tt);
+		g_hash_table_iter_remove(&iter);
+	}
+
+	g_clear_pointer(&imagedisplay->tile_textures, g_hash_table_destroy);
+}
+
+static gboolean
+imagedisplay_render(GtkGLArea *area, GdkGLContext *context)
+{
+	Imagedisplay *imagedisplay = IMAGEDISPLAY(area);
+	const char *gl_env = g_getenv("VIPS_DISP_GL");
+
+	if (imagedisplay->gl_failed || (gl_env && !g_strcmp0(gl_env, "0")))
+		return TRUE;
+
+	gtk_gl_area_make_current(area);
+
+	if (gtk_gl_area_get_error(area)) {
+		imagedisplay->gl_failed = TRUE;
+		return TRUE;
+	}
+
+	if (!imagedisplay->gl_prog) {
+		if (!imagedisplay_gl_init(imagedisplay)) {
+			g_warning("vipsdisp: GL compositor init failed, "
+				"falling back to the GSK renderer");
+			imagedisplay->gl_failed = TRUE;
+			return TRUE;
+		}
+
+		g_message("vipsdisp: GL compositor enabled");
+	}
+
+	int width = gtk_widget_get_width(GTK_WIDGET(imagedisplay));
+	int height = gtk_widget_get_height(GTK_WIDGET(imagedisplay));
+	int scale_factor = gtk_widget_get_scale_factor(GTK_WIDGET(imagedisplay));
+
+	if (width <= 0 || height <= 0)
+		return TRUE;
+
+	int pw = width * scale_factor;
+	int ph = height * scale_factor;
+
+	glViewport(0, 0, pw, ph);
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glClearColor(0.12f, 0.12f, 0.13f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+
+	if (!imagedisplay->tilecache ||
+		imagedisplay->tilecache->n_levels == 0)
+		return TRUE;
+
+	graphene_rect_t paint;
+	paint.origin.x = imagedisplay->paint_rect.left;
+	paint.origin.y = imagedisplay->paint_rect.top;
+	paint.size.width = imagedisplay->paint_rect.width;
+	paint.size.height = imagedisplay->paint_rect.height;
+
+	VipsRect viewport;
+	int z = tilecache_prepare(imagedisplay->tilecache,
+		imagedisplay->scale, imagedisplay->x, imagedisplay->y,
+		&paint, &viewport);
+
+	/* logical -> device pixels
+	 */
+	double s = imagedisplay->scale * scale_factor;
+	double ox = imagedisplay->x * scale_factor;
+	double oy = imagedisplay->y * scale_factor;
+	double px = imagedisplay->paint_rect.left * scale_factor;
+	double py = imagedisplay->paint_rect.top * scale_factor;
+
+	glEnable(GL_SCISSOR_TEST);
+	glScissor((GLint) px,
+		(GLint) (ph - py - imagedisplay->paint_rect.height * scale_factor),
+		(GLsizei) (imagedisplay->paint_rect.width * scale_factor),
+		(GLsizei) (imagedisplay->paint_rect.height * scale_factor));
+
+	glUseProgram(imagedisplay->gl_prog);
+	glActiveTexture(GL_TEXTURE0);
+	glUniform1i(glGetUniformLocation(imagedisplay->gl_prog, "u_tex"), 0);
+	glUniform2f(glGetUniformLocation(imagedisplay->gl_prog, "u_size"),
+		(float) TILE_SIZE, (float) TILE_SIZE);
+
+	/* Back to front.
+	 */
+	for (int i = imagedisplay->tilecache->n_levels - 1; i >= z; i--)
+		for (GSList *p = imagedisplay->tilecache->visible[i]; p; p = p->next) {
+			Tile *tile = TILE(p->data);
+
+			GLuint tex = imagedisplay_tile_texture(imagedisplay, tile);
+			if (!tex)
+				continue;
+
+			double x0 = tile->bounds0.left * s - ox + px;
+			double y0 = tile->bounds0.top * s - oy + py;
+			double x1 = x0 + tile->bounds0.width * s;
+			double y1 = y0 + tile->bounds0.height * s;
+
+			float nx0 = (float) (2.0 * x0 / pw - 1.0);
+			float nx1 = (float) (2.0 * x1 / pw - 1.0);
+			float ny0 = (float) (1.0 - 2.0 * y0 / ph);
+			float ny1 = (float) (1.0 - 2.0 * y1 / ph);
+
+			float verts[] = {
+				nx0, ny0, 0, 0,
+				nx1, ny0, 1, 0,
+				nx0, ny1, 0, 1,
+				nx1, ny1, 1, 1,
+			};
+
+			glBindBuffer(GL_ARRAY_BUFFER, imagedisplay->gl_vbo);
+			glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof verts, verts);
+			glBindVertexArray(imagedisplay->gl_vao);
+			glBindTexture(GL_TEXTURE_2D, tex);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		}
+
+	glDisable(GL_SCISSOR_TEST);
+	glBindVertexArray(0);
+	glUseProgram(0);
+
+	imagedisplay->gl_ready = TRUE;
+
+	return TRUE;
+}
+
 static void
 imagedisplay_class_init(ImagedisplayClass *class)
 {
@@ -812,6 +1156,8 @@ imagedisplay_class_init(ImagedisplayClass *class)
 	gobject_class->get_property = imagedisplay_get_property;
 
 	widget_class->snapshot = imagedisplay_snapshot;
+
+	GTK_GL_AREA_CLASS(class)->render = imagedisplay_render;
 
 	g_object_class_install_property(gobject_class, PROP_TILESOURCE,
 		g_param_spec_object("tilesource",

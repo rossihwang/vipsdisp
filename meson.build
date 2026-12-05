@@ -62,6 +62,7 @@ vipsdisp_deps += declare_dependency(
 # need draw_line with the "draw-point" option
 vipsdisp_deps += dependency('vips', version: '>=8.19')
 vipsdisp_deps += gtk_dep
+vipsdisp_deps += dependency('epoxy')
 
 # Courtesy check that the compiler supports the cleanup attribute
 glib_dep = dependency('glib-2.0')
