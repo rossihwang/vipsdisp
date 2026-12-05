@@ -1038,7 +1038,7 @@ imagedisplay_render(GtkGLArea *area, GdkGLContext *context)
 	Imagedisplay *imagedisplay = IMAGEDISPLAY(area);
 	const char *gl_env = g_getenv("VIPS_DISP_GL");
 
-	if (imagedisplay->gl_failed || (gl_env && !g_strcmp0(gl_env, "0")))
+	if (gl_env && !g_strcmp0(gl_env, "0"))
 		return TRUE;
 
 	gtk_gl_area_make_current(area);
@@ -1046,17 +1046,6 @@ imagedisplay_render(GtkGLArea *area, GdkGLContext *context)
 	if (gtk_gl_area_get_error(area)) {
 		imagedisplay->gl_failed = TRUE;
 		return TRUE;
-	}
-
-	if (!imagedisplay->gl_prog) {
-		if (!imagedisplay_gl_init(imagedisplay)) {
-			g_warning("vipsdisp: GL compositor init failed, "
-				"falling back to the GSK renderer");
-			imagedisplay->gl_failed = TRUE;
-			return TRUE;
-		}
-
-		g_message("vipsdisp: GL compositor enabled");
 	}
 
 	int width = gtk_widget_get_width(GTK_WIDGET(imagedisplay));
@@ -1069,12 +1058,30 @@ imagedisplay_render(GtkGLArea *area, GdkGLContext *context)
 	int pw = width * scale_factor;
 	int ph = height * scale_factor;
 
+	/* Always paint a defined backdrop, even if the compositor failed to
+	 * init. The area is still snapshotted by GSK, so leaving the buffer
+	 * undefined gives us flickering noise around the image.
+	 */
 	glViewport(0, 0, pw, ph);
 	glDisable(GL_DEPTH_TEST);
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	glClearColor(0.12f, 0.12f, 0.13f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
+
+	if (imagedisplay->gl_failed)
+		return TRUE;
+
+	if (!imagedisplay->gl_prog) {
+		if (!imagedisplay_gl_init(imagedisplay)) {
+			g_warning("vipsdisp: GL compositor init failed, "
+				"falling back to the GSK renderer");
+			imagedisplay->gl_failed = TRUE;
+			return TRUE;
+		}
+
+		g_message("vipsdisp: GL compositor enabled");
+	}
 
 	if (!imagedisplay->tilecache ||
 		imagedisplay->tilecache->n_levels == 0)
