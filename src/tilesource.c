@@ -155,7 +155,7 @@ typedef struct _TilesourceUpdate {
  * open all pages if pages_same_size is set.
  */
 static VipsImage *
-tilesource_open(Tilesource *tilesource, int level)
+tilesource_open(Tilesource *tilesource, int level, int shrink)
 {
 	/* We open all pages of toilet roll images. We open ->page of multipage
 	 * images, since pages can vary in size (eg. PDF or TIFF) and we can't
@@ -243,6 +243,13 @@ tilesource_open(Tilesource *tilesource, int level)
 			"scale", tilesource->zoom / (1 << level),
 			NULL);
 	}
+	else if (shrink > 1)
+		/* No page spec support, but we can ask the loader to decode at
+		 * a reduced scale. Much cheaper for big JPEGs.
+		 */
+		image = vips_image_new_from_file(tilesource->filename,
+			"shrink", shrink,
+			NULL);
 	else
 		/* No page spec support.
 		 */
@@ -258,6 +265,7 @@ static gboolean
 tilesource_render_notify_idle(void *user_data)
 {
 	TilesourceUpdate *update = (TilesourceUpdate *) user_data;
+
 	Tilesource *tilesource = update->tilesource;
 
 	/* Only bother fetching the updated tile if it's from our current
@@ -347,7 +355,7 @@ tilesource_image(Tilesource *tilesource, VipsImage **mask_out, int current_z)
 				break;
 		level = VIPS_CLIP(0, i - 1, tilesource->level_count - 1);
 
-		if (!(image = tilesource_open(tilesource, level)))
+		if (!(image = tilesource_open(tilesource, level, 1)))
 			return NULL;
 
 		tilesource->image_width = tilesource->level_width[0];
@@ -363,13 +371,45 @@ tilesource_image(Tilesource *tilesource, VipsImage **mask_out, int current_z)
 		/* A non-pyramidal image from a file.
 		 */
 
+		int shrink = 1;
+
+		if (current_z > 0 &&
+			tilesource->filename &&
+			vips_isprefix("jpeg", tilesource->loader) &&
+			tilesource->n_pages <= 1)
+			shrink = 1 << VIPS_MIN(current_z, 3);
+
 		// will open all pages, or tilesource->page if this is a multipage
 		// image whose pages vary in size
-		if (!(image = tilesource_open(tilesource, 0)))
+		if (!(image = tilesource_open(tilesource, 0, shrink)))
 			return NULL;
 
-		tilesource->image_width = image->Xsize;
-		tilesource->image_height = image->Ysize;
+		if (shrink > 1) {
+			// the rest of the code works in level0 coordinates
+			tilesource->image_width = tilesource->base ?
+				tilesource->base->Xsize :
+				tilesource->level_width[0];
+			tilesource->image_height = tilesource->base ?
+				tilesource->base->Ysize :
+				tilesource->level_height[0];
+
+			// loaders round up, but we need exactly level0 >> z
+			int w = VIPS_MAX(1, tilesource->image_width >> current_z);
+			int h = VIPS_MAX(1, tilesource->image_height >> current_z);
+
+			if (image->Xsize != w || image->Ysize != h) {
+				VipsImage *cropped;
+
+				if (vips_crop(image, &cropped, 0, 0, w, h, NULL))
+					return NULL;
+				VIPS_UNREF(image);
+				image = cropped;
+			}
+		}
+		else {
+			tilesource->image_width = image->Xsize;
+			tilesource->image_height = image->Ysize;
+		}
 
 #ifdef DEBUG
 		printf("\tloading page %d\n", tilesource->page);
@@ -1233,9 +1273,29 @@ tilesource_force_load(Tilesource *tilesource)
 		/* We can't just call prepare on image_region -- this will get region
 		 * ownership tangled up. Crop and average a pixel.
 		 */
+		g_autoptr(VipsImage) shrunk = NULL;
+		VipsImage *load = tilesource->base;
+
+		/* For big JPEGs the display will open a shrunk decode, so warm
+		 * that instead of forcing a full-resolution decode. It is much
+		 * cheaper and the load is then in the vips cache when the image
+		 * is shown.
+		 */
+		if (tilesource->filename &&
+			vips_isprefix("jpeg", tilesource->loader) &&
+			tilesource->base->Xsize >= 64 &&
+			tilesource->base->Ysize >= 64) {
+			shrunk = vips_image_new_from_file(tilesource->filename,
+				"shrink", 8,
+				NULL);
+			if (!shrunk)
+				return -1;
+			load = shrunk;
+		}
+
 		g_autoptr(VipsImage) pixel = NULL;
 		double d;
-		if (vips_crop(tilesource->base, &pixel, 0, 0, 1, 1, NULL) ||
+		if (vips_crop(load, &pixel, 0, 0, 1, 1, NULL) ||
 			vips_avg(pixel, &d, NULL))
 			return -1;
 	}
@@ -1680,7 +1740,7 @@ tilesource_get_pyramid_subifd(Tilesource *tilesource)
 		if (i >= MAX_LEVELS)
 			break;
 
-		g_autoptr(VipsImage) level = tilesource_open(tilesource, i);
+		g_autoptr(VipsImage) level = tilesource_open(tilesource, i, 1);
 		if (!level)
 			// some OMEs have strange tile sizes for some levels, ignore them
 			break;
@@ -1735,7 +1795,7 @@ tilesource_get_pyramid_page(Tilesource *tilesource)
 		if (i >= MAX_LEVELS)
 			break;
 
-		g_autoptr(VipsImage) level = tilesource_open(tilesource, i);
+		g_autoptr(VipsImage) level = tilesource_open(tilesource, i, 1);
 		if (!level)
 			return;
 		tilesource->level_width[i] = level->Xsize;
@@ -1905,7 +1965,7 @@ tilesource_new_from_file(const char *filename)
 	 */
 	tilesource->pages_same_size = TRUE;
 	vips_error_freeze();
-	g_autoptr(VipsImage) x = tilesource_open(tilesource, 0);
+	g_autoptr(VipsImage) x = tilesource_open(tilesource, 0, 1);
 	vips_error_thaw();
 	if (x) {
 		/* All pages worked. We can update n_pages.
@@ -1955,7 +2015,7 @@ tilesource_new_from_file(const char *filename)
 
 	/* And now we can reopen in the correct mode.
 	 */
-	g_autoptr(VipsImage) base = tilesource_open(tilesource, 0);
+	g_autoptr(VipsImage) base = tilesource_open(tilesource, 0, 1);
 	if (!base)
 		return NULL;
 	if (tilesource_set_base(tilesource, base))
