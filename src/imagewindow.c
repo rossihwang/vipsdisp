@@ -245,10 +245,21 @@ imagewindow_active_add(Imagewindow *win, Imageui *imageui)
 		for (GSList *p = win->active; p; p = p->next) {
 			Active *active = (Active *) p->data;
 
+			/* Never evict the image being displayed: the stack and
+			 * win->imageui still point at it.
+			 */
+			if (active->imageui == win->imageui)
+				continue;
+
 			if (!oldest ||
 				active->timestamp < oldest->timestamp)
 				oldest = active;
 		}
+
+		/* Nothing evictable.
+		 */
+		if (!oldest)
+			break;
 
 		imagewindow_active_remove(win, oldest);
 	}
